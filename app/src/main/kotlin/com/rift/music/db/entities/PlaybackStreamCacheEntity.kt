@@ -86,4 +86,14 @@ data class PlaybackStreamCacheEntity(
      * Whether this cache entry is valid or has been invalidated (e.g. on HTTP 403/404/416).
      */
     val isValid: Boolean = true,
+
+    /**
+     * InnerTube client name that resolved this stream (e.g. "ANDROID_VR", "IOS").
+     */
+    val clientName: String? = null,
+
+    /**
+     * Exact HTTP User-Agent used to resolve and validate this stream.
+     */
+    val userAgent: String? = null,
 )

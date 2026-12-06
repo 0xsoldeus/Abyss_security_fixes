@@ -44,6 +44,8 @@ import com.rift.music.di.DownloadCache
 import com.rift.music.di.PlayerCache
 import com.rift.music.ui.utils.resize
 import com.rift.music.constants.AutoDownloadOnLikeKey
+import com.rift.music.playback.diagnostics.CachedStreamUrl
+import com.rift.music.playback.diagnostics.PlaybackHttpDiagnostics
 import com.rift.music.utils.YTPlayerUtils
 import com.rift.music.utils.enumPreference
 import com.rift.music.utils.get
@@ -92,7 +94,7 @@ constructor(
     private val connectivityManager = context.getSystemService<ConnectivityManager>()!!
     private val audioQuality by enumPreference(context, AudioQualityKey, AudioQuality.AUTO)
     private val ipVersion by enumPreference(context, IpVersionKey, IpVersion.AUTO)
-    private val songUrlCache = HashMap<String, Pair<String, Long>>()
+    private val songUrlCache = HashMap<String, CachedStreamUrl>()
     // Keep a reference to context so we can read DataStore prefs for JioSaavn support
     private val appContext: Context = context
 
@@ -181,8 +183,15 @@ constructor(
             // was "<", which paired with the expiry being stored as a bare duration
             // (see below) meant a cached URL was reused forever, long past the point
             // where YouTube stopped serving it, and never re-resolved.
-            songUrlCache[mediaId]?.takeIf { it.second > System.currentTimeMillis() }?.let {
-                return@Factory dataSpec.withUri(it.first.toUri())
+            songUrlCache[mediaId]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let { cached ->
+                val userAgent = PlaybackHttpDiagnostics.resolveUserAgentForStream(cached.url, cached.userAgent)
+                val builder = dataSpec.buildUpon().setUri(cached.url.toUri())
+                if (userAgent != null) {
+                    builder.setHttpRequestHeaders(
+                        PlaybackHttpDiagnostics.mergeUserAgentHeader(dataSpec.httpRequestHeaders, userAgent)
+                    )
+                }
+                return@Factory builder.build()
             }
 
             val playbackData = runBlocking(Dispatchers.IO) {
@@ -323,9 +332,20 @@ constructor(
             // Absolute deadline, not a bare duration — the read above compares this
             // against System.currentTimeMillis(). MusicService's resolver already
             // stored it this way; this one was ~6h past the epoch, i.e. always stale.
-            songUrlCache[mediaId] =
-                streamUrl to System.currentTimeMillis() + (playbackData.streamExpiresInSeconds * 1000L)
-            dataSpec.withUri(streamUrl.toUri())
+            songUrlCache[mediaId] = CachedStreamUrl(
+                url = streamUrl,
+                expiresAtMs = System.currentTimeMillis() + (playbackData.streamExpiresInSeconds * 1000L),
+                clientName = playbackData.clientName,
+                userAgent = playbackData.userAgent,
+            )
+            val userAgent = PlaybackHttpDiagnostics.resolveUserAgentForStream(streamUrl, playbackData.userAgent)
+            val builder = dataSpec.buildUpon().setUri(streamUrl.toUri())
+            if (userAgent != null) {
+                builder.setHttpRequestHeaders(
+                    PlaybackHttpDiagnostics.mergeUserAgentHeader(dataSpec.httpRequestHeaders, userAgent)
+                )
+            }
+            builder.build()
         }
 
     val downloadNotificationHelper =

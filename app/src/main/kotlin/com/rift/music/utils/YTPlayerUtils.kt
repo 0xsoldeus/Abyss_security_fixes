@@ -174,6 +174,10 @@ object YTPlayerUtils {
         /** True when the stream is sourced from an HTTP add-on. */
         val isAddonStream: Boolean = false,
         val addonName: String? = null,
+        /** InnerTube client name that resolved the stream (e.g. ANDROID_VR, IOS, WEB_REMIX). */
+        val clientName: String? = null,
+        /** Exact HTTP User-Agent used to resolve and validate the stream. */
+        val userAgent: String? = null,
     )
     /**
      * Custom player response intended to use for playback.
@@ -403,6 +407,7 @@ object YTPlayerUtils {
         var streamUrl: String? = null
         var streamExpiresInSeconds: Int? = null
         var streamPlayerResponse: PlayerResponse? = null
+        var resolvedClient: YouTubeClient? = null
         var retryMainPlayerResponse: PlayerResponse? = if (usedAgeRestrictedClient != null) mainPlayerResponse else null
 
         // Check current status
@@ -574,6 +579,7 @@ object YTPlayerUtils {
                     /** skip [validateStatus] for privately owned tracks */
                     Timber.tag(logTag).d("Skipping validation for privately owned track: ${currentClient.clientName}")
                     Timber.tag(TAG).i("Playback: client=${currentClient.clientName}, videoId=$videoId, private=true")
+                    resolvedClient = currentClient
                     break
                 }
 
@@ -583,6 +589,7 @@ object YTPlayerUtils {
                     PlaybackLogManager.log(PlaybackLogLevel.INFO, "Stream validated", currentClient.clientName)
                     // Log for release builds
                     Timber.tag(TAG).i("Playback: client=${currentClient.clientName}, videoId=$videoId")
+                    resolvedClient = currentClient
                     break
                 } else {
                     Timber.tag(logTag).d("Stream validation failed for client: ${currentClient.clientName}")
@@ -600,6 +607,7 @@ object YTPlayerUtils {
                                     Timber.tag(logTag).d("N-transformed URL VALIDATED OK!")
                                     streamUrl = nTransformed
                                     nTransformWorked = true
+                                    resolvedClient = currentClient
                                     Timber.tag(TAG).i("Playback: client=${currentClient.clientName}, videoId=$videoId (cipher n-transform)")
                                 }
                             }
@@ -671,12 +679,14 @@ object YTPlayerUtils {
             Timber.tag(logTag).d("SUCCESS: Got playback data for uploaded track - format=${format.mimeType}")
         }
         PlaybackData(
-            audioConfig,
-            videoDetails,
-            playbackTracking,
-            format,
-            streamUrl,
-            expiresInSeconds,
+            audioConfig = audioConfig,
+            videoDetails = videoDetails,
+            playbackTracking = playbackTracking,
+            format = format,
+            streamUrl = streamUrl,
+            streamExpiresInSeconds = expiresInSeconds,
+            clientName = resolvedClient?.clientName,
+            userAgent = resolvedClient?.userAgent,
         )
     }.onFailure { e ->
         Timber.tag(logTag).e(e, "Playback resolution failed")
@@ -764,7 +774,17 @@ object YTPlayerUtils {
             val response = httpClient.newCall(requestBuilder.build()).execute()
             response.use {
                 val isSuccessful = it.isSuccessful || it.code == 206
-                Timber.tag(logTag).d("Stream URL validation result: ${if (isSuccessful) "Success" else "Failed"} (${it.code})")
+                val safeHost = try { java.net.URI(url).host ?: "unknown" } catch (_: Exception) { "unknown" }
+                Timber.tag(logTag).d(
+                    "Stream URL validation: status=${it.code}, client=${client?.clientName ?: "WEB"}, host=$safeHost, ok=$isSuccessful"
+                )
+                if (!isSuccessful) {
+                    PlaybackLogManager.log(
+                        PlaybackLogLevel.WARNING,
+                        "Stream validation failed (HTTP ${it.code})",
+                        "client=${client?.clientName ?: "WEB"}, host=$safeHost"
+                    )
+                }
                 return isSuccessful
             }
         } catch (e: Exception) {

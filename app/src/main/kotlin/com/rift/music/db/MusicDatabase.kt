@@ -123,7 +123,7 @@ class MusicDatabase(
         SortedSongAlbumMap::class,
         PlaylistSongMapPreview::class,
     ],
-    version = 39,
+    version = 40,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3),
@@ -184,6 +184,7 @@ abstract class InternalDatabase : RoomDatabase() {
                         MIGRATION_24_25,
                         MIGRATION_35_36,
                         MIGRATION_38_39,
+                        MIGRATION_39_40,
                     )
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
@@ -816,6 +817,28 @@ val MIGRATION_38_39 =
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_stream_cache_trackId` ON `playback_stream_cache` (`trackId`)")
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_stream_cache_expiresAtMs` ON `playback_stream_cache` (`expiresAtMs`)")
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_stream_cache_isValid` ON `playback_stream_cache` (`isValid`)")
+        }
+    }
+
+val MIGRATION_39_40 =
+    object : Migration(39, 40) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            fun hasColumn(table: String, column: String): Boolean {
+                db.query("PRAGMA table_info('$table')".toSQLiteQuery()).use { cursor ->
+                    val nameIdx = cursor.getColumnIndex("name")
+                    while (cursor.moveToNext()) {
+                        if (nameIdx >= 0 && cursor.getString(nameIdx) == column) return true
+                    }
+                }
+                return false
+            }
+
+            if (!hasColumn("playback_stream_cache", "clientName")) {
+                db.execSQL("ALTER TABLE playback_stream_cache ADD COLUMN clientName TEXT DEFAULT NULL")
+            }
+            if (!hasColumn("playback_stream_cache", "userAgent")) {
+                db.execSQL("ALTER TABLE playback_stream_cache ADD COLUMN userAgent TEXT DEFAULT NULL")
+            }
         }
     }
 

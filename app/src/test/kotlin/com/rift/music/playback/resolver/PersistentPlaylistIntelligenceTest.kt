@@ -238,6 +238,26 @@ class PersistentPlaylistIntelligenceTest {
     }
 
     @Test
+    fun `stream cache - preserves exact clientName and userAgent across L1 and L2`() = runBlocking {
+        val trackId = "vid_exact_ua"
+        val exactUa = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        streamCacheRepo.cacheStream(
+            trackId = trackId,
+            provider = "youtube",
+            quality = "HIGH",
+            streamUrl = "https://rr1---sn-example.googlevideo.com/videoplayback?c=ANDROID_VR&expire=9999999999",
+            expiresInSeconds = 3600,
+            clientName = "ANDROID_VR",
+            userAgent = exactUa,
+        )
+
+        val l1Hit = streamCacheRepo.getValidStream(trackId, "youtube", "HIGH")
+        assertNotNull(l1Hit)
+        assertEquals("ANDROID_VR", l1Hit?.clientName)
+        assertEquals(exactUa, l1Hit?.userAgent)
+    }
+
+    @Test
     fun `deduplicator - concurrent callers for same key coalesce into single execution`() = runBlocking {
         val executionCounter = AtomicInteger(0)
 

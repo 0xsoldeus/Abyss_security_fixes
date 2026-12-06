@@ -186,6 +186,10 @@ import com.rift.music.playback.audio.TrackAnalyzerAudioProcessor
 import com.rift.music.playback.diagnostics.PlaybackDiagnostics
 import com.rift.music.playback.diagnostics.PlaybackErrorInfo
 import com.rift.music.playback.diagnostics.PlaybackEventType
+import com.rift.music.playback.diagnostics.CachedStreamUrl
+import com.rift.music.playback.diagnostics.PlaybackHttpDiagnostics
+import com.rift.music.playback.diagnostics.SafeStreamMeta
+import com.rift.music.playback.diagnostics.StreamOrigin
 import com.rift.music.playback.dj.DjEngine
 import com.rift.music.playback.events.OptionalPlaybackEventDispatcher
 import com.rift.music.playback.events.PlaybackEventDispatcher
@@ -510,14 +514,29 @@ class MusicService :
     private var silenceSkipJob: Job? = null
 
     // URL cache for stream URLs - class-level so it can be invalidated on errors
-    private val songUrlCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val songUrlCache = ConcurrentHashMap<String, CachedStreamUrl>()
+    private val lastResolvedStreamOrigin = ConcurrentHashMap<String, StreamOrigin>()
+    private val lastResolvedClientName = ConcurrentHashMap<String, String>()
+    private val lastResolvedRawToTargetId = ConcurrentHashMap<String, String>()
+    private val lastResolvedSafeMeta = ConcurrentHashMap<String, SafeStreamMeta>()
 
-    private fun cacheSongUrl(key: String, url: String, expiresInSeconds: Int) {
+    private fun cacheSongUrl(
+        key: String,
+        url: String,
+        expiresInSeconds: Int,
+        clientName: String? = null,
+        userAgent: String? = null,
+    ) {
         val now = System.currentTimeMillis()
         if (songUrlCache.size > 100) {
-            songUrlCache.entries.removeIf { it.value.second <= now }
+            songUrlCache.entries.removeIf { it.value.expiresAtMs <= now }
         }
-        songUrlCache[key] = url to (now + expiresInSeconds * 1000L)
+        songUrlCache[key] = CachedStreamUrl(
+            url = url,
+            expiresAtMs = now + expiresInSeconds * 1000L,
+            clientName = clientName,
+            userAgent = userAgent,
+        )
     }
 
     // Flag to bypass cache when quality changes - forces fresh stream fetch
@@ -1678,11 +1697,17 @@ class MusicService :
                 }
 
                 // Check if already in cache or downloaded
-                val cached = songUrlCache[effKey]?.takeIf { it.second > System.currentTimeMillis() }
+                val cached = songUrlCache[effKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }
                 if (cached != null) continue
                 val streamCacheHit = playbackStreamCacheRepository.getValidStream(resolvedMediaId, effProvider, audioQuality.name)
                 if (streamCacheHit != null) {
-                    cacheSongUrl(effKey, streamCacheHit.streamUrl, ((streamCacheHit.expiresAtMs - System.currentTimeMillis()) / 1000).toInt())
+                    cacheSongUrl(
+                        key = effKey,
+                        url = streamCacheHit.streamUrl,
+                        expiresInSeconds = ((streamCacheHit.expiresAtMs - System.currentTimeMillis()) / 1000).toInt(),
+                        clientName = streamCacheHit.clientName,
+                        userAgent = streamCacheHit.userAgent,
+                    )
                     continue
                 }
                 if (isFullyCached(downloadCache, resolvedMediaId) || isFullyCached(playerCache, effKey)) continue
@@ -1706,7 +1731,13 @@ class MusicService :
                         } else {
                             losslessStreamMediaIds.remove(resolvedMediaId)
                         }
-                        cacheSongUrl(effKey, streamUrl, playbackData.streamExpiresInSeconds)
+                        cacheSongUrl(
+                            key = effKey,
+                            url = streamUrl,
+                            expiresInSeconds = playbackData.streamExpiresInSeconds,
+                            clientName = playbackData.clientName,
+                            userAgent = playbackData.userAgent,
+                        )
                         playbackStreamCacheRepository.cacheStream(
                             trackId = resolvedMediaId,
                             provider = when {
@@ -1723,6 +1754,8 @@ class MusicService :
                             bitrate = playbackData.format.bitrate,
                             sampleRate = playbackData.format.audioSampleRate,
                             contentLength = playbackData.format.contentLength ?: 0L,
+                            clientName = playbackData.clientName,
+                            userAgent = playbackData.userAgent,
                         )
 
                         val format = playbackData.format
@@ -2810,15 +2843,11 @@ class MusicService :
         }
     }
 
-    /**
-     * Extracts the HTTP response code from an error's cause chain.
-     * Returns null if no HTTP response code is found.
-     */
-    private fun getHttpResponseCode(error: PlaybackException): Int? {
+    private fun getHttpResponseException(error: PlaybackException): HttpDataSource.InvalidResponseCodeException? {
         var cause: Throwable? = error.cause
         while (cause != null) {
             if (cause is HttpDataSource.InvalidResponseCodeException) {
-                return cause.responseCode
+                return cause
             }
             cause = cause.cause
         }
@@ -2826,12 +2855,22 @@ class MusicService :
     }
 
     /**
+     * Extracts the HTTP response code from an error's cause chain.
+     * Returns null if no HTTP response code is found.
+     */
+    private fun getHttpResponseCode(error: PlaybackException): Int? {
+        return getHttpResponseException(error)?.responseCode
+    }
+
+    /**
      * Enriches the onPlayerError log so a client report of just "IO unspecified
-     * (2000)" is diagnosable from logcat alone: HTTP status, network state,
-     * retry count, media source, and the full cause chain.
+     * (2000)" or HTTP 403 is diagnosable from logcat alone: device/OS/Media3
+     * environment, stream origin, selected InnerTube client, safe stream host/expiry,
+     * HTTP status, safe response headers, sanitised error body, and cause chain.
      */
     private fun logPlayerErrorDetail(error: PlaybackException, mediaId: String?) {
-        val httpCode = getHttpResponseCode(error)?.toString() ?: "-"
+        val httpException = getHttpResponseException(error)
+        val httpCode = httpException?.responseCode?.toString() ?: "-"
         val transport = runCatching {
             val net = connectivityManager.activeNetwork
             if (net == null) "none"
@@ -2849,12 +2888,23 @@ class MusicService :
             "${uri.host ?: "?"}(${uri.path?.length ?: 0}p,${uri.query?.length ?: 0}q)"
         } ?: "?"
         val retries = mediaId?.let { currentMediaIdRetryCount[it] ?: 0 } ?: 0
+        val origin = mediaId?.let { lastResolvedStreamOrigin[it] }
+        val clientName = mediaId?.let { lastResolvedClientName[it] }
+        val safeMeta = mediaId?.let { lastResolvedSafeMeta[it] }
+        val env = PlaybackHttpDiagnostics.buildEnvironmentSummary()
 
         Timber.tag(TAG).w(
-            "Player error detail | mediaId=$mediaId | errorCode=${error.errorCode} | http=$httpCode | " +
+            "Player error detail | $env | mediaId=$mediaId | errorCode=${error.errorCode} | http=$httpCode | " +
+                "origin=${origin ?: "unknown"} | client=${clientName ?: safeMeta?.clientParam ?: "unknown"} | " +
+                "host=${safeMeta?.host ?: "?"} | expire=${safeMeta?.expireEpochSec ?: "?"} | ipFamily=${safeMeta?.ipFamily ?: "?"} | " +
                 "net=${if (isNetworkConnected.value) "connected" else "disconnected"}/$transport | " +
                 "retries=$retries | source=$source | state=${player.playbackState}"
         )
+        if (httpException != null) {
+            val safeHeaders = PlaybackHttpDiagnostics.filterDiagnosticHeaders(httpException.headerFields)
+            val sanitizedBody = PlaybackHttpDiagnostics.sanitizeErrorBody(httpException.responseBody)
+            Timber.tag(TAG).w("HTTP error context | status=${httpException.responseCode} | headers=$safeHeaders | body=$sanitizedBody")
+        }
         var cause = error.cause
         var depth = 0
         while (cause != null && depth < 6) {
@@ -3100,39 +3150,53 @@ class MusicService :
      * Clears both player cache and download cache, plus URL cache.
      */
     private fun performAggressiveCacheClear(mediaId: String) {
-        Timber.tag(TAG).d("Performing aggressive cache clear for $mediaId")
-
-        // Clear URL cache. Lossless/Spine streams live under the "#flac"
-        // namespace (see createDataSourceFactory's effKey), so clearing only the
-        // plain id left a half-written FLAC body in place: every later resolve
-        // read those bytes back and failed with the same
-        // ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED, forever.
-        songUrlCache.remove(mediaId)
-        songUrlCache.remove("$mediaId#flac")
+        clearInMemoryAndPlayerCaches(mediaId)
         scope.launch(Dispatchers.IO) {
-            playbackStreamCacheRepository.invalidateAllForTrack(mediaId)
-            val base = mediaId.removeSuffix("#flac")
-            if (base != mediaId) {
+            invalidatePersistentStreamCaches(mediaId)
+        }
+    }
+
+    private suspend fun performAggressiveCacheClearAndAwait(mediaId: String) {
+        clearInMemoryAndPlayerCaches(mediaId)
+        withContext(Dispatchers.IO) {
+            invalidatePersistentStreamCaches(mediaId)
+        }
+    }
+
+    private fun clearInMemoryAndPlayerCaches(mediaId: String) {
+        val mappedTargetId = lastResolvedRawToTargetId[mediaId]
+        val idsToClear = listOfNotNull(mediaId, mappedTargetId).distinct()
+        Timber.tag(TAG).d("Performing aggressive cache clear for ids=$idsToClear (cacheInvalidated=true)")
+
+        for (id in idsToClear) {
+            songUrlCache.remove(id)
+            songUrlCache.remove("$id#flac")
+            for (key in listOf(id, "$id#flac")) {
+                try {
+                    playerCache.removeResource(key)
+                    Timber.tag(TAG).d("Cleared player cache for $key")
+                } catch (e: Exception) {
+                    Timber.tag(TAG).e(e, "Failed to clear player cache for $key")
+                }
+            }
+            try {
+                YTPlayerUtils.forceRefreshForVideo(id)
+                Timber.tag(TAG).d("Cleared decryption caches for $id")
+            } catch (e: Exception) {
+                Timber.tag(TAG).e(e, "Failed to clear decryption caches for $id")
+            }
+        }
+    }
+
+    private suspend fun invalidatePersistentStreamCaches(mediaId: String) {
+        val mappedTargetId = lastResolvedRawToTargetId[mediaId]
+        val idsToClear = listOfNotNull(mediaId, mappedTargetId).distinct()
+        for (id in idsToClear) {
+            playbackStreamCacheRepository.invalidateAllForTrack(id)
+            val base = id.removeSuffix("#flac")
+            if (base != id) {
                 playbackStreamCacheRepository.invalidateAllForTrack(base)
             }
-        }
-
-        // Clear player cache
-        for (key in listOf(mediaId, "$mediaId#flac")) {
-            try {
-                playerCache.removeResource(key)
-                Timber.tag(TAG).d("Cleared player cache for $key")
-            } catch (e: Exception) {
-                Timber.tag(TAG).e(e, "Failed to clear player cache for $key")
-            }
-        }
-
-        // Clear decryption caches
-        try {
-            YTPlayerUtils.forceRefreshForVideo(mediaId)
-            Timber.tag(TAG).d("Cleared decryption caches for $mediaId")
-        } catch (e: Exception) {
-            Timber.tag(TAG).e(e, "Failed to clear decryption caches for $mediaId")
         }
     }
 
@@ -3399,7 +3463,7 @@ class MusicService :
     }
 
     /**
-     * Handles expired URL (403) errors by clearing caches and retrying.
+     * Handles HTTP 403/410 errors by invalidating caches, forcing fresh resolution, and retrying.
      */
     private fun handleExpiredUrlError(mediaId: String?) {
         if (mediaId == null) {
@@ -3408,20 +3472,36 @@ class MusicService :
         }
 
         incrementRetryCount(mediaId)
+        val mappedTargetId = lastResolvedRawToTargetId[mediaId]
+        val wasFresh = lastResolvedStreamOrigin[mediaId] == StreamOrigin.FRESH_RESOLUTION
+
+        // Force bypass of L1/L2 cache on next resolution so an async DB invalidation
+        // can never race with player.prepare() and return the same failing URL.
+        bypassCacheForQualityChange.add(mediaId)
+        if (mappedTargetId != null) {
+            bypassCacheForQualityChange.add(mappedTargetId)
+        }
 
         // Clear the cached URL
         songUrlCache.remove(mediaId)
-        Timber.tag(TAG).d("Cleared cached URL for $mediaId")
+        if (mappedTargetId != null) {
+            songUrlCache.remove(mappedTargetId)
+        }
+        Timber.tag(TAG).i(
+            "HTTP 403/410 recovery for $mediaId: cacheInvalidated=true, freshResolutionAttempted=true, " +
+                "wasFreshResolution=$wasFresh, origin=${lastResolvedStreamOrigin[mediaId]}"
+        )
 
         // Clear decryption caches
         try {
-            YTPlayerUtils.forceRefreshForVideo(mediaId)
+            YTPlayerUtils.forceRefreshForVideo(mappedTargetId ?: mediaId)
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "Failed to clear decryption caches")
         }
 
         retryJob?.cancel()
         retryJob = scope.launch {
+            performAggressiveCacheClearAndAwait(mediaId)
             delay(RETRY_DELAY_MS)
 
             // Seek to current position to force URL re-resolution
@@ -3733,6 +3813,21 @@ class MusicService :
         ).show()
     }
 
+    private fun buildStreamDataSpec(
+        spec: androidx.media3.datasource.DataSpec,
+        streamUrl: String,
+        explicitUserAgent: String? = null,
+    ): androidx.media3.datasource.DataSpec {
+        val userAgent = PlaybackHttpDiagnostics.resolveUserAgentForStream(streamUrl, explicitUserAgent)
+        val builder = spec.buildUpon().setUri(streamUrl.toUri())
+        if (userAgent != null) {
+            builder.setHttpRequestHeaders(
+                PlaybackHttpDiagnostics.mergeUserAgentHeader(spec.httpRequestHeaders, userAgent)
+            )
+        }
+        return builder.build()
+    }
+
         private fun createDataSourceFactory(): DataSource.Factory {
         return ResolvingDataSource.Factory(createCacheDataSource()) { dataSpec ->
             val rawMediaId = dataSpec.key ?: error("No media id")
@@ -3772,6 +3867,9 @@ class MusicService :
                 }
             } else {
                 rawMediaId
+            }
+            if (rawMediaId != mediaId) {
+                lastResolvedRawToTargetId[rawMediaId] = mediaId
             }
 
             // Lossless namespaces the whole cache chain so FLAC and Opus/AAC bytes
@@ -3817,18 +3915,51 @@ class MusicService :
                     return@Factory spec
                 }
 
-                songUrlCache[effKey]?.takeIf { it.second > System.currentTimeMillis() }?.let {
+                songUrlCache[effKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let { cached ->
+                    val cachedUrl = cached.url
+                    val safeMeta = PlaybackHttpDiagnostics.extractSafeStreamMeta(cachedUrl)
+                    val resolvedClient = cached.clientName ?: safeMeta.clientParam
+                    lastResolvedStreamOrigin[rawMediaId] = StreamOrigin.L1_MEMORY
+                    lastResolvedStreamOrigin[mediaId] = StreamOrigin.L1_MEMORY
+                    lastResolvedSafeMeta[rawMediaId] = safeMeta
+                    lastResolvedSafeMeta[mediaId] = safeMeta
+                    resolvedClient?.let { c ->
+                        lastResolvedClientName[rawMediaId] = c
+                        lastResolvedClientName[mediaId] = c
+                    }
+                    Timber.tag(TAG).d(
+                        "Stream resolved from L1_MEMORY: mediaId=$mediaId, client=$resolvedClient, host=${safeMeta.host}, expire=${safeMeta.expireEpochSec}"
+                    )
                     scope.launch(Dispatchers.IO) { recoverSong(mediaId) }
-                    return@Factory spec.withUri(it.first.toUri())
+                    return@Factory buildStreamDataSpec(spec, cachedUrl, cached.userAgent)
                 }
 
                 val cachedStream = runBlocking(Dispatchers.IO) {
                     playbackStreamCacheRepository.getValidStream(mediaId, effProvider, audioQuality.name)
                 }
                 if (cachedStream != null) {
-                    cacheSongUrl(effKey, cachedStream.streamUrl, ((cachedStream.expiresAtMs - System.currentTimeMillis()) / 1000).toInt())
+                    val safeMeta = PlaybackHttpDiagnostics.extractSafeStreamMeta(cachedStream.streamUrl)
+                    val resolvedClient = cachedStream.clientName ?: safeMeta.clientParam
+                    lastResolvedStreamOrigin[rawMediaId] = StreamOrigin.L2_ROOM
+                    lastResolvedStreamOrigin[mediaId] = StreamOrigin.L2_ROOM
+                    lastResolvedSafeMeta[rawMediaId] = safeMeta
+                    lastResolvedSafeMeta[mediaId] = safeMeta
+                    resolvedClient?.let { c ->
+                        lastResolvedClientName[rawMediaId] = c
+                        lastResolvedClientName[mediaId] = c
+                    }
+                    Timber.tag(TAG).d(
+                        "Stream resolved from L2_ROOM: mediaId=$mediaId, client=$resolvedClient, host=${safeMeta.host}, expire=${safeMeta.expireEpochSec}"
+                    )
+                    cacheSongUrl(
+                        key = effKey,
+                        url = cachedStream.streamUrl,
+                        expiresInSeconds = ((cachedStream.expiresAtMs - System.currentTimeMillis()) / 1000).toInt(),
+                        clientName = cachedStream.clientName,
+                        userAgent = cachedStream.userAgent,
+                    )
                     scope.launch(Dispatchers.IO) { recoverSong(mediaId) }
-                    return@Factory spec.withUri(cachedStream.streamUrl.toUri())
+                    return@Factory buildStreamDataSpec(spec, cachedStream.streamUrl, cachedStream.userAgent)
                 }
             } else {
                 Timber.tag("MusicService").i("BYPASSING CACHE for $mediaId due to quality change")
@@ -3946,7 +4077,13 @@ class MusicService :
                     losslessStreamMediaIds.remove(mediaId)
                 }
 
-                cacheSongUrl(effKey, streamUrl, nonNullPlayback.streamExpiresInSeconds)
+                cacheSongUrl(
+                    key = effKey,
+                    url = streamUrl,
+                    expiresInSeconds = nonNullPlayback.streamExpiresInSeconds,
+                    clientName = nonNullPlayback.clientName,
+                    userAgent = nonNullPlayback.userAgent,
+                )
                 runBlocking(Dispatchers.IO) {
                     playbackStreamCacheRepository.cacheStream(
                         trackId = mediaId,
@@ -3964,6 +4101,8 @@ class MusicService :
                         bitrate = nonNullPlayback.format.bitrate,
                         sampleRate = nonNullPlayback.format.audioSampleRate,
                         contentLength = nonNullPlayback.format.contentLength ?: 0L,
+                        clientName = nonNullPlayback.clientName,
+                        userAgent = nonNullPlayback.userAgent,
                     )
                 }
 
@@ -3999,7 +4138,24 @@ class MusicService :
                 // Direct static file URLs (Tidal, Spine, JioSaavn, HTTP Add-on) and standard YouTube streams
                 // must stream using Media3's open-ended byte ranges without manual CHUNK_LENGTH slicing,
                 // which causes HTTP 416 errors and cutoffs during seeks or high-buffer playback.
-                return@Factory spec.withUri(streamUrl.toUri())
+                val safeMeta = PlaybackHttpDiagnostics.extractSafeStreamMeta(streamUrl)
+                val origin = if (isExternalStaticStream) StreamOrigin.EXTERNAL_PROVIDER else StreamOrigin.FRESH_RESOLUTION
+                val resolvedClient = nonNullPlayback.clientName ?: safeMeta.clientParam
+
+                lastResolvedStreamOrigin[rawMediaId] = origin
+                lastResolvedStreamOrigin[mediaId] = origin
+                lastResolvedSafeMeta[rawMediaId] = safeMeta
+                lastResolvedSafeMeta[mediaId] = safeMeta
+                if (resolvedClient != null) {
+                    lastResolvedClientName[rawMediaId] = resolvedClient
+                    lastResolvedClientName[mediaId] = resolvedClient
+                }
+                Timber.tag(TAG).i(
+                    "Stream resolved ($origin): mediaId=$mediaId, client=${resolvedClient ?: "external"}, " +
+                        "host=${safeMeta.host}, expire=${safeMeta.expireEpochSec}, ipFamily=${safeMeta.ipFamily}"
+                )
+
+                return@Factory buildStreamDataSpec(spec, streamUrl, nonNullPlayback.userAgent)
             }
         }
     }

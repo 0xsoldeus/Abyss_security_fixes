@@ -103,6 +103,8 @@ class PlaybackStreamCacheRepository @Inject constructor(
         bitrate: Int = 0,
         sampleRate: Int? = null,
         contentLength: Long = 0L,
+        clientName: String? = null,
+        userAgent: String? = null,
     ) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         // Extract URL 'expire' query param if present for ground-truth YouTube timestamp
@@ -123,6 +125,8 @@ class PlaybackStreamCacheRepository @Inject constructor(
             sampleRate = sampleRate,
             contentLength = contentLength,
             isValid = true,
+            clientName = clientName,
+            userAgent = userAgent,
         )
 
         memoryCache[key] = entry
