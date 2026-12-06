@@ -82,6 +82,17 @@ object PlaybackHttpDiagnostics {
     }
 
     /**
+     * Returns true when [mediaId] points to a user-owned local audio file or MediaStore URI
+     * that must be played directly without online provider resolution or stream caching.
+     */
+    fun isLocalMediaId(mediaId: String?): Boolean {
+        if (mediaId.isNullOrBlank()) return false
+        return mediaId.startsWith("content://") ||
+            mediaId.startsWith("file://") ||
+            mediaId.startsWith("/storage/")
+    }
+
+    /**
      * Resolves the HTTP User-Agent that matches the InnerTube client which generated [streamUrl].
      * Prevents OkHttp's default "okhttp/..." User-Agent from causing HTTP 403 mismatches
      * against googlevideo.com CDN nodes when YTPlayerUtils.validateStatus() used the client UA.

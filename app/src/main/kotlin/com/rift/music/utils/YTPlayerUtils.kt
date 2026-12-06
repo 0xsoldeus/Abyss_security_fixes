@@ -669,6 +669,15 @@ object YTPlayerUtils {
             throw Exception("Could not find stream url")
         }
 
+        if (resolvedClient == null) {
+            Timber.tag(logTag).e("All playback clients failed stream validation for videoId=$videoId")
+            throw PlaybackException(
+                "Stream unavailable: all playback clients failed validation",
+                null,
+                PlaybackException.ERROR_CODE_REMOTE_ERROR,
+            )
+        }
+
         // format + streamUrl came from a response that DID succeed, so a missing
         // expiry here is the genuinely rare case (a client omitting the field) —
         // default rather than throw away an otherwise-playable stream.

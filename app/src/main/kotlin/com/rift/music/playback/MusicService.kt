@@ -3082,8 +3082,10 @@ class MusicService :
             return
         }
 
-        // Aggressive cache clearing for all playback errors
-        if (mediaId != null) {
+        val isLocal = PlaybackHttpDiagnostics.isLocalMediaId(mediaId)
+
+        // Aggressive cache clearing for online playback errors only (never touch online caches for local files)
+        if (mediaId != null && !isLocal) {
             performAggressiveCacheClear(mediaId)
         }
 
@@ -3098,6 +3100,9 @@ class MusicService :
                 Timber.tag(TAG).d("AudioTrack error detected (${error.errorCode}), performing safe recovery")
                 handleAudioRendererError(mediaId)
                 return
+            }
+            isLocal -> {
+                Timber.tag(TAG).w("Local media playback error for $mediaId, skipping online recovery")
             }
             isRangeNotSatisfiableError(error) -> {
                 Timber.tag(TAG).d("Range Not Satisfiable (416) detected, performing strict recovery")
@@ -3127,9 +3132,10 @@ class MusicService :
             }
         }
 
-        // For IO_UNSPECIFIED and IO_BAD_HTTP_STATUS, try recovery first
-        if (error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+        // For IO_UNSPECIFIED and IO_BAD_HTTP_STATUS on online streams, try recovery first
+        if (!isLocal &&
+            (error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)) {
             Timber.tag(TAG).d("IO error detected (${error.errorCode}), attempting recovery")
             handleGenericIOError(mediaId)
             return
@@ -3832,12 +3838,9 @@ class MusicService :
         return ResolvingDataSource.Factory(createCacheDataSource()) { dataSpec ->
             val rawMediaId = dataSpec.key ?: error("No media id")
 
-            // Local files (content://, file://, /storage/) - skip YouTube resolution
+            // Local files (content://, file://, /storage/) - skip online resolution
             // DefaultDataSource in the chain handles local URIs natively
-            if (rawMediaId.startsWith("content://") ||
-                rawMediaId.startsWith("file://") ||
-                rawMediaId.startsWith("/storage/")
-            ) {
+            if (PlaybackHttpDiagnostics.isLocalMediaId(rawMediaId)) {
                 return@Factory dataSpec
             }
 

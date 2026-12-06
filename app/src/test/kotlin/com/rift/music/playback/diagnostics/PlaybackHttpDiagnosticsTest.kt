@@ -162,4 +162,16 @@ class PlaybackHttpDiagnosticsTest {
         assertEquals("https://www.jiosaavn.com/", merged["Referer"])
         assertEquals("CustomAddonAgent/2.0", merged["User-Agent"])
     }
+
+    @Test
+    fun `isLocalMediaId isolates local MediaStore and file URIs from online providers`() {
+        assertTrue(PlaybackHttpDiagnostics.isLocalMediaId("content://media/external/audio/media/42"))
+        assertTrue(PlaybackHttpDiagnostics.isLocalMediaId("file:///storage/emulated/0/Music/track.flac"))
+        assertTrue(PlaybackHttpDiagnostics.isLocalMediaId("/storage/emulated/0/Music/track.mp3"))
+
+        assertFalse(PlaybackHttpDiagnostics.isLocalMediaId("dQw4w9WgXcQ"))
+        assertFalse(PlaybackHttpDiagnostics.isLocalMediaId("spotify:3n3Ppam7vgaVa1iaRUc9Lp"))
+        assertFalse(PlaybackHttpDiagnostics.isLocalMediaId(null))
+        assertFalse(PlaybackHttpDiagnostics.isLocalMediaId("  "))
+    }
 }

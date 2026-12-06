@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.HttpDataSource
 import com.rift.music.R
+import com.rift.music.playback.diagnostics.PlaybackHttpDiagnostics
 
 @Composable
 fun PlaybackError(
@@ -50,10 +51,11 @@ fun PlaybackError(
     val causeChain = remember(error) {
         generateSequence(error as Throwable) { it.cause }.take(8).toList()
     }
-    val httpStatus = remember(causeChain) {
+    val httpException = remember(causeChain) {
         causeChain.filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
-            .firstOrNull()?.responseCode
+            .firstOrNull()
     }
+    val httpStatus = httpException?.responseCode
     // First real message anywhere in the chain, innermost first — that's the one
     // that names the actual failure.
     val chainMessage = remember(causeChain) {
@@ -82,6 +84,18 @@ fun PlaybackError(
             httpStatus?.let { appendLine("http: $it") }
             appendLine("detail: $rawErrorMessage")
             appendLine("chain: $chainTypes")
+            appendLine("env: ${PlaybackHttpDiagnostics.buildEnvironmentSummary()}")
+            httpException?.let { httpErr ->
+                val safeMeta = PlaybackHttpDiagnostics.extractSafeStreamMeta(httpErr.dataSpec.uri.toString())
+                val sentUa = httpErr.dataSpec.httpRequestHeaders.entries
+                    .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                val safeHeaders = PlaybackHttpDiagnostics.filterDiagnosticHeaders(httpErr.headerFields)
+                val sanitizedBody = PlaybackHttpDiagnostics.sanitizeErrorBody(httpErr.responseBody)
+                appendLine("host: ${safeMeta.host} | c=${safeMeta.clientParam ?: "?"} | ipFamily=${safeMeta.ipFamily} | expire=${safeMeta.expireEpochSec ?: "?"}")
+                appendLine("ua_sent: ${sentUa?.take(64) ?: "NONE(OkHttp-default)"}")
+                if (safeHeaders.isNotEmpty()) appendLine("headers: $safeHeaders")
+                if (!sanitizedBody.isNullOrBlank()) appendLine("body: $sanitizedBody")
+            }
         }
     }
     val clipboard = LocalClipboardManager.current
