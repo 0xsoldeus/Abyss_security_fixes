@@ -5,6 +5,9 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
+        <!-- Settings contain authentication data; exclude the entire mixed store. -->
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="sharedpref" path="." />
         <exclude
             domain="file"
             path="./exoplayer" />
@@ -16,6 +19,9 @@
             path="exoplayer_internal.db" />
     </cloud-backup>
     <device-transfer>
+        <!-- Settings contain authentication data; exclude the entire mixed store. -->
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="sharedpref" path="." />
         <exclude
             domain="file"
             path="./exoplayer" />
