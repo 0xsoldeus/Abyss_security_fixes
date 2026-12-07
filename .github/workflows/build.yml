@@ -53,7 +53,15 @@ jobs:
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3584M -Dkotlin.daemon.jvm.options=-Xmx1536M -XX:+UseParallelGC"
         run: |
-          ./gradlew :app:assembleArm64FossDebug --no-daemon --console=plain
+          ./gradlew :spine:testDebugUnitTest :app:assembleArm64FossDebug --no-daemon --console=plain
+
+      - name: Upload Spine test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spine-test-results
+          path: spine/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: warn
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
