@@ -12,6 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import kotlinx.serialization.json.JsonElement
 import java.util.concurrent.TimeUnit
 
 internal object QuickJsExecutor {
@@ -109,7 +110,8 @@ internal object QuickJsExecutor {
         }
     }
 
-    suspend fun callExport(moduleId: String, functionName: String, args: List<String>): Result<String> {
+    suspend fun callExport(moduleId: String, functionName: String, args: List<JsonElement>): Result<String> {
+        require(functionName in setOf("searchTracks", "getTrackStreamUrl")) { "Unsupported module export" }
         val qjs = synchronized(engineLock) { engines[moduleId] }
             ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
 
@@ -122,7 +124,7 @@ internal object QuickJsExecutor {
                     throw IllegalStateException("$functionName is not a function on module $moduleId")
                 }
 
-                val argsStr = args.joinToString(",")
+                val argsStr = serializeModuleArguments(args)
                 Log.d(TAG, "  Calling $functionName($argsStr)")
 
                 // evaluate() converts the Promise JSValue via toString() instead of
@@ -138,7 +140,7 @@ internal object QuickJsExecutor {
                             return;
                         }
                         try {
-                            var r = await __fn($argsStr);
+                            var r = await __fn(...JSON.parse($argsStr));
                             __spine_resolved_json = typeof r === 'string' ? r : JSON.stringify(r);
                         } catch(e) {
                             __spine_resolved_json = JSON.stringify({ error: e && e.message ? e.message : String(e) });

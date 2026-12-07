@@ -12,6 +12,7 @@ import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import timber.log.Timber
 
 class ModuleManager {
@@ -111,8 +112,7 @@ class ModuleManager {
         limit: Int = 50,
         settings: Map<String, String> = emptyMap(),
     ): Result<ModuleSearchResponse> = withContext(Dispatchers.IO) {
-        val settingsJson = settings.entries.joinToString(",") { "\"${it.key}\":\"${it.value}\"" }
-        val contextArg = "{settings:{value:{$settingsJson}}}"
+        val contextArg = moduleContext(settings)
         Log.d(TAG, "▶ searchTracks() module=${loaded.module.id} query=\"$query\" limit=$limit settings=$settings")
         Log.d(TAG, "  contextArg: $contextArg")
 
@@ -120,7 +120,7 @@ class ModuleManager {
             val result = QuickJsExecutor.callExport(
                 moduleId = loaded.module.id,
                 functionName = "searchTracks",
-                args = listOf("\"$query\"", limit.toString(), contextArg),
+                args = listOf(JsonPrimitive(query), JsonPrimitive(limit), contextArg),
             ).getOrThrow()
 
             Log.d(TAG, "  searchTracks result: ${result.length} chars")
@@ -147,8 +147,7 @@ class ModuleManager {
         trackId: String,
         settings: Map<String, String> = emptyMap(),
     ): Result<ModuleStreamResponse> = withContext(Dispatchers.IO) {
-        val settingsJson = settings.entries.joinToString(",") { "\"${it.key}\":\"${it.value}\"" }
-        val contextArg = "{settings:{value:{$settingsJson}}}"
+        val contextArg = moduleContext(settings)
         Log.d(TAG, "▶ getStreamUrl() module=${loaded.module.id} trackId=$trackId settings=$settings")
         Log.d(TAG, "  contextArg: $contextArg")
 
@@ -156,7 +155,7 @@ class ModuleManager {
             val result = QuickJsExecutor.callExport(
                 moduleId = loaded.module.id,
                 functionName = "getTrackStreamUrl",
-                args = listOf("\"$trackId\"", "\"\"", contextArg),
+                args = listOf(JsonPrimitive(trackId), JsonPrimitive(""), contextArg),
             ).getOrThrow()
 
             Log.d(TAG, "  getStreamUrl result: ${result.length} chars")
