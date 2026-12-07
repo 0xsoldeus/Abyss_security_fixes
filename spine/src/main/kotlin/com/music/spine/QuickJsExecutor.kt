@@ -41,17 +41,17 @@ internal object QuickJsExecutor {
     suspend fun loadModule(moduleId: String, jsCode: String, fetchBase: String = ""): Result<Unit> {
         synchronized(engineLock) {
             if (engines.containsKey(moduleId)) {
-                Log.d(TAG, "▶ loadModule($moduleId) — ENGINE CACHE HIT")
+
                 return Result.success(Unit)
             }
             while (engines.size >= maxConcurrent) {
                 val lruId = engines.keys.firstOrNull() ?: break
-                Log.d(TAG, "  Evicting LRU module engine: $lruId")
+
                 engines.remove(lruId)?.close()
             }
         }
 
-        Log.d(TAG, "▶ loadModule($moduleId) fetchBase=$fetchBase jsCodeLength=${jsCode.length}")
+
         return withContext(Dispatchers.Default) {
             Log.d(TAG, "  Creating QuickJS engine...")
             val qjs = QuickJs.create(Dispatchers.Default)
@@ -65,8 +65,8 @@ internal object QuickJsExecutor {
                 Log.d(TAG, "  ✓ Polyfills loaded")
 
                 val cleanCode = preprocessModuleCode(jsCode)
-                Log.d(TAG, "  Preprocessed code: ${jsCode.length} → ${cleanCode.length} chars")
-                Log.d(TAG, "  First 200 chars: ${cleanCode.take(200)}")
+
+
 
                 Log.d(TAG, "  Evaluating IIFE wrapper...")
                 val iifeResult = qjs.evaluate<String>(
@@ -90,7 +90,7 @@ internal object QuickJsExecutor {
                     'ok'
                     """.trimIndent()
                 )
-                Log.d(TAG, "  IIFE result: $iifeResult")
+
 
                 val iifeError = qjs.evaluate<String>("__spine_iife_error || 'none'")
                 if (iifeError != "none") {
@@ -99,11 +99,11 @@ internal object QuickJsExecutor {
                 Log.d(TAG, "  ✓ IIFE no errors")
 
                 val availableKeys = qjs.evaluate<String>("Object.keys(__spine_mod).join(', ')")
-                Log.d(TAG, "  Module exports: [$availableKeys]")
+
             }.onSuccess {
                 synchronized(engineLock) { engines[moduleId] = qjs }
             }.onFailure {
-                Log.e(TAG, "  ✗ loadModule FAILED for $moduleId: ${it.message}", it)
+                Log.e(TAG, "Spine operation failed; details omitted")
                 qjs.close()
             }.map { }
         }
@@ -113,17 +113,17 @@ internal object QuickJsExecutor {
         val qjs = synchronized(engineLock) { engines[moduleId] }
             ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
 
-        Log.d(TAG, "▶ callExport($moduleId, $functionName) args=$args")
+
         return withContext(Dispatchers.Default) {
             runCatching {
                 val hasFn = qjs.evaluate<String>("typeof __spine_mod['$functionName']")
-                Log.d(TAG, "  typeof $functionName: $hasFn")
+
                 if (hasFn != "function") {
                     throw IllegalStateException("$functionName is not a function on module $moduleId")
                 }
 
                 val argsStr = args.joinToString(",")
-                Log.d(TAG, "  Calling $functionName($argsStr)")
+
 
                 // evaluate() converts the Promise JSValue via toString() instead of
                 // awaiting it.  Workaround: store the resolved JSON in a global var
@@ -148,18 +148,18 @@ internal object QuickJsExecutor {
                 )
 
                 val rawResult = qjs.evaluate<String>("__spine_resolved_json")
-                Log.d(TAG, "  ═══ RAW RESULT (${rawResult.length} chars) ═══")
-                Log.d(TAG, "  ${rawResult.take(2000)}")
+
+
                 rawResult
             }.onFailure {
-                Log.e(TAG, "  ✗ callExport FAILED for $moduleId.$functionName: ${it.message}", it)
+                Log.e(TAG, "Spine operation failed; details omitted")
             }
         }
     }
 
     fun unload(moduleId: String) {
         synchronized(engineLock) { engines.remove(moduleId) }?.close()
-        Log.d(TAG, "Unloaded module $moduleId")
+
     }
 
     fun unloadAll() {
@@ -188,7 +188,7 @@ internal object QuickJsExecutor {
                 }
                 if (code[i] == '`') {
                     val extracted = code.substring(contentStart, i).trim()
-                    Log.d(TAG, "  ✓ Extracted template literal: ${extracted.length} chars")
+
                     return extracted
                 }
                 i++
@@ -207,22 +207,22 @@ internal object QuickJsExecutor {
         qjs.define("console") {
             function("log", object : FunctionBinding<Unit> {
                 override fun invoke(args: Array<Any?>) {
-                    Log.d(TAG, "[JS] ${args.joinToString(" ") { it?.toString() ?: "null" }}")
+
                 }
             })
             function("error", object : FunctionBinding<Unit> {
                 override fun invoke(args: Array<Any?>) {
-                    Log.e(TAG, "[JS-ERR] ${args.joinToString(" ") { it?.toString() ?: "null" }}")
+                    Log.e(TAG, "Spine operation failed; details omitted")
                 }
             })
             function("warn", object : FunctionBinding<Unit> {
                 override fun invoke(args: Array<Any?>) {
-                    Log.w(TAG, "[JS-WARN] ${args.joinToString(" ") { it?.toString() ?: "null" }}")
+
                 }
             })
             function("info", object : FunctionBinding<Unit> {
                 override fun invoke(args: Array<Any?>) {
-                    Log.i(TAG, "[JS-INFO] ${args.joinToString(" ") { it?.toString() ?: "null" }}")
+
                 }
             })
         }
@@ -238,14 +238,14 @@ internal object QuickJsExecutor {
                     val body = args[3]?.toString()
                     val url = resolveUrl(rawUrl, fetchBase)
 
-                    Log.d(TAG, "  → fetch $method $url")
-                    if (body != null) Log.d(TAG, "    body: ${body.take(200)}")
+
+
 
                     val (statusCode, responseBody) = fetchUrlSync(url, method, headersJson, body)
 
-                    Log.d(TAG, "    HTTP $statusCode (${responseBody.length} bytes)")
+
                     if (statusCode >= 400) {
-                        Log.e(TAG, "    HTTP ERROR $statusCode: ${responseBody.take(500)}")
+                        Log.e(TAG, "Spine operation failed; details omitted")
                     }
                     val respObj = org.json.JSONObject().apply {
                         put("status", statusCode)
@@ -367,7 +367,7 @@ internal object QuickJsExecutor {
                 response.code to responseBody
             }
         } catch (e: Exception) {
-            Log.e(TAG, "    fetch FAILED: $method $url — ${e.message}", e)
+            Log.e(TAG, "Spine operation failed; details omitted")
             throw e
         }
     }
